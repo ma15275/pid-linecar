@@ -38,3 +38,28 @@ docs/               硬件清单、PID 笔记、调试记录
 
 这个仓库是**学习笔记 + 代码骨架**，不是能直接编译的完整工程。
 真正的工程会用 CubeMX 生成，然后把这些逻辑搬进 `Core/Src/main.c`。
+
+## 推到我自己的 GitHub
+
+这个仓库现在只在本地。想传到 GitHub 上，按顺序来：
+
+**1. 先把身份改成自己的**（现在用的是占位身份 `GitHub 练习`）
+
+```powershell
+git config user.name  "你的名字"
+git config user.email "你的邮箱"
+```
+
+**2. 网页新建一个空仓库**——不要勾 "Add a README file"
+
+**3. 关联并推送**
+
+```powershell
+git remote add origin https://github.com/你的用户名/仓库名.git
+git push -u origin main
+```
+
+**4. 弹窗输用户名 + PAT**（不是账号密码，生成方法见 `../00-从这里开始.md` 2.2）
+
+> 推送前先 `git status` 扫一眼，确认没把密码、密钥、`Drivers/` 里的大文件带上去。
+
