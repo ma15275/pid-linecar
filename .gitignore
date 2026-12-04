@@ -1,0 +1,40 @@
+# ---- Keil 编译产物：绝对不要提交 ----
+Objects/
+Listings/
+DebugConfig/
+RTE/
+*.hex
+*.bin
+*.axf
+*.map
+*.lst
+*.o
+*.d
+*.crf
+*.dep
+*.lnp
+
+# ---- Keil 个人配置：每个人窗口布局不一样，提交了只会互相覆盖 ----
+*.uvguix.*
+*.uvoptx
+*.scvd
+JLinkLog.txt
+JLinkSettings.ini
+
+# ---- CubeMX ----
+# Drivers/ 约 20MB。取舍：
+#   提交 → 别人 clone 下来直接能编译
+#   忽略 → 仓库轻，但必须在 README 写清楚"用 CubeMX 打开 .ioc 重新生成"
+# 新手建议先提交，省得别人问你怎么跑不起来。
+# Drivers/
+.mxproject
+*.ioc.bak
+
+# ---- 系统垃圾 ----
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- 编辑器 ----
+.vscode/
+.idea/
