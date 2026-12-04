@@ -1,15 +1,15 @@
 /**
   ******************************************************************************
   * @file    main.c
-  * @brief   6 路灰度循迹小车控制骨架（STM32F103C8T6 + TB6612）
+  * @brief   6 路模拟灰度循迹小车控制骨架（STM32F103C8T6 + TB6612）
   *
-  * 说明：
-  *   这是学习用的骨架，不是能直接编译的工程。
-  *   真正写的时候用 CubeMX 生成一份，然后把 USER CODE 段里的内容搬过去。
-  *   CubeMX 生成的部分（MX_xxx_Init、SystemClock_Config）不要手写。
+  * 和数字版的区别只有"读传感器"这一层：
+  *   数字版：HAL_GPIO_ReadPin() 直接得到 0/1
+  *   模拟版：ADC + DMA 采到 0~4095，自己跟阈值比出 0/1
+  * 误差计算、PD、电机输出全部不变。
   *
   * 引脚（详见 docs/6路灰度-配置.md）：
-  *   灰度 1~6 : PA4 PA5 PA6 PA7 PB0 PB1   （同时是 ADC1_IN4~9，以后换模拟不用改线）
+  *   灰度 1~6 : PA4 PA5 PA6 PA7 PB0 PB1   → ADC1_IN4 ~ IN9
   *   左电机   : PWMA=PA0(TIM2_CH1)  AIN1=PB12  AIN2=PB13
   *   右电机   : PWMB=PA1(TIM2_CH2)  BIN1=PB14  BIN2=PB15
   *   使能     : STBY=PB11（拉高才工作）
@@ -17,52 +17,80 @@
   */
 
 #include "main.h"
+#include <stdio.h>   /* snprintf，只给调试打印用；不打印可以删 */
 
-/* ======== 可调参数：都放最上面，方便现场改 ======== */
-#define SENSOR_ACTIVE_LEVEL   GPIO_PIN_RESET   /* 黑线输出低电平；反了就改 SET */
+/* ======== 可调参数 ======== */
 #define SENSOR_COUNT          6
 
-#define PWM_MAX               999              /* 对应 CubeMX 里 TIM2 的 Period */
-#define BASE_SPEED            600              /* 直行基准速度，约 60% 占空比 */
-#define MIN_SPEED             300              /* 保底速度，再低电机可能不转 */
+/* 12 位 ADC，满量程 0~4095。这个值必须实测后改，见文档第 4 节 */
+#define GRAY_THRESHOLD        2000
+
+/* 黑线读数比白底低就写 1；如果你的模块反了（黑线电压更高）改 0 */
+#define GRAY_BLACK_IS_LOW     1
+
+#define PWM_MAX               999
+#define BASE_SPEED            600
+#define MIN_SPEED             300
 
 #define KP                    40
 #define KD                    25
 
-/* ======== 6 路灰度：从左到右 ======== */
-static GPIO_TypeDef *const SENSOR_PORT[SENSOR_COUNT] = {
-  GPIOA, GPIOA, GPIOA, GPIOA, GPIOB, GPIOB
-};
-static const uint16_t SENSOR_PIN[SENSOR_COUNT] = {
-  GPIO_PIN_4, GPIO_PIN_5, GPIO_PIN_6, GPIO_PIN_7, GPIO_PIN_0, GPIO_PIN_1
-};
+/* CubeMX 生成的句柄 */
+extern ADC_HandleTypeDef  hadc1;
+extern UART_HandleTypeDef huart1;   /* 只用于调试打印，没开串口就删掉这两行 */
+
+/* ======== ADC 采样缓冲：DMA 自动往里写，永远是最新值 ======== */
+static volatile uint16_t adc_buf[SENSOR_COUNT] __attribute__((aligned(4)));
+
 /* 权重：中心对称，3 号 4 号之间为 0 */
-static const int8_t SENSOR_W[SENSOR_COUNT] = {
-  -5, -3, -1, +1, +3, +5
-};
+static const int8_t SENSOR_W[SENSOR_COUNT] = { -5, -3, -1, +1, +3, +5 };
 
 /* ======== 状态 ======== */
 static int16_t last_error = 0;
 static int8_t  last_dir   = 0;    /* 0=直行 1=偏右 2=偏左 */
 
-/* ======== 读 6 路：返回位图，bit0 = 最左 ======== */
-static uint8_t LineSensor_Read(void)
+/* ======== 传感器初始化：校准 + 启动 DMA ======== */
+void Gray_Init(void)
+{
+  HAL_ADCEx_Calibration_Start(&hadc1);   /* F1 必须校准，否则零点漂 */
+  HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buf, SENSOR_COUNT);
+}
+
+/* ======== 读原始值（调试用） ======== */
+uint16_t Gray_Raw(uint8_t i)
+{
+  return (i < SENSOR_COUNT) ? adc_buf[i] : 0;
+}
+
+/* ======== 6 路模拟量 → 位图 ======== */
+static uint8_t Gray_ReadMask(void)
 {
   uint8_t s = 0;
 
   for (uint8_t i = 0; i < SENSOR_COUNT; i++)
   {
-    if (HAL_GPIO_ReadPin(SENSOR_PORT[i], SENSOR_PIN[i]) == SENSOR_ACTIVE_LEVEL)
-    {
-      s |= (uint8_t)(1u << i);
-    }
+#if GRAY_BLACK_IS_LOW
+    if (adc_buf[i] < GRAY_THRESHOLD) s |= (uint8_t)(1u << i);
+#else
+    if (adc_buf[i] > GRAY_THRESHOLD) s |= (uint8_t)(1u << i);
+#endif
   }
 
   return s;
 }
 
+/* ======== 打印 6 路原始值（校准阈值时用，PA9 接 USB-TTL 的 RX） ======== */
+void Gray_DebugPrint(void)
+{
+  char line[64];
+  int n = snprintf(line, sizeof(line), "%4u %4u %4u %4u %4u %4u\r\n",
+                   adc_buf[0], adc_buf[1], adc_buf[2],
+                   adc_buf[3], adc_buf[4], adc_buf[5]);
+  HAL_UART_Transmit(&huart1, (uint8_t *)line, (uint16_t)n, 10);
+}
+
 /* ======== 位图 → 误差（-5 ~ +5，已归一化） ======== */
-static int16_t LineSensor_Error(uint8_t s, uint8_t *count)
+static int16_t Gray_Error(uint8_t s, uint8_t *count)
 {
   int16_t sum = 0;
   uint8_t c = 0;
@@ -76,7 +104,7 @@ static int16_t LineSensor_Error(uint8_t s, uint8_t *count)
     }
   }
 
-  /* 6 路间距小，过弯常有多路同时压线，必须除以数量，否则误差会跳变 */
+  /* 6 路间距小，过弯常有多路同时压线，必须除以数量，否则误差跳变 */
   if (c > 1)
   {
     sum = sum / c;
@@ -113,11 +141,11 @@ static void Motor_Stop(void)
 /* ======== 循迹主任务：放在 10ms 定时器中断里 ======== */
 void LineFollow_Task(void)
 {
-  uint8_t  s     = LineSensor_Read();
+  uint8_t  s     = Gray_ReadMask();
   uint8_t  count = 0;
-  int16_t  error = LineSensor_Error(s, &count);
+  int16_t  error = Gray_Error(s, &count);
 
-  /* 丢线：按上次偏向找线，比直接停住好 */
+  /* 丢线：按上次偏向找线 */
   if (count == 0)
   {
     if (last_dir == 1)      Motor_Set(MIN_SPEED, BASE_SPEED);
@@ -126,14 +154,14 @@ void LineFollow_Task(void)
     return;
   }
 
-  /* PD：误差变化量 × KD 抑制超调 */
+  /* PD */
   int16_t derivative = error - last_error;
   int32_t correction = (int32_t)KP * error + (int32_t)KD * derivative;
 
   int32_t left  = BASE_SPEED - correction;
   int32_t right = BASE_SPEED + correction;
 
-  /* 保底速度，防止占空比太低电机不转 */
+  /* 保底速度 */
   if (left  < MIN_SPEED) left  = MIN_SPEED;
   if (right < MIN_SPEED) right = MIN_SPEED;
 
@@ -152,18 +180,21 @@ int main(void)
   HAL_Init();
   SystemClock_Config();
 
-  /* TODO: MX_GPIO_Init(); MX_TIM2_Init(); MX_TIM3_Init(); */
+  /* TODO: MX_GPIO_Init(); MX_DMA_Init(); MX_ADC1_Init();
+           MX_TIM2_Init(); MX_TIM3_Init(); MX_USART1_UART_Init(); */
 
   /* STBY 拉高，否则 TB6612 不输出 */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_11, GPIO_PIN_SET);
 
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
-  HAL_TIM_Base_Start_IT(&htim3);
+
+  Gray_Init();                        /* 校准 ADC + 开 DMA */
+  HAL_TIM_Base_Start_IT(&htim3);      /* 10ms 控制节拍 */
 
   while (1)
   {
-    /* 控制逻辑在 TIM3 中断里，这里空着 */
+    /* 控制逻辑在 TIM3 中断里；想调阈值就在这里定期调 Gray_DebugPrint() */
   }
 }
 
